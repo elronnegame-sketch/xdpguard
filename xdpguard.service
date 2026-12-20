@@ -1,0 +1,14 @@
+[Unit]
+Description=XDPGuard - filtre anti-DDoS XDP
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/xdpguard start
+ExecStop=/usr/local/sbin/xdpguard stop
+ExecReload=/usr/local/sbin/xdpguard restart
+
+[Install]
+WantedBy=multi-user.target
