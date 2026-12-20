@@ -51,8 +51,20 @@ echo "  noyau $(uname -r) OK"
 
 step "Installation des dependances (clang, libbpf, bpftool...)"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq clang llvm libbpf-dev bpftool python3 ethtool iproute2 git >/dev/null
+# Sans abonnement, les depots "enterprise" Proxmox renvoient 401 : ce n'est
+# pas bloquant, les paquets necessaires viennent des depots Debian.
+if ! apt-get update -qq 2>/tmp/xdpguard-apt.err; then
+    if grep -q enterprise.proxmox.com /tmp/xdpguard-apt.err; then
+        warn "depot Proxmox 'enterprise' inaccessible (pas d'abonnement) - ignore, on continue"
+    else
+        warn "apt-get update a signale des erreurs - on tente quand meme l'installation"
+        sed 's/^/    /' /tmp/xdpguard-apt.err
+    fi
+fi
+if ! apt-get install -y -qq clang llvm libbpf-dev bpftool python3 ethtool iproute2 git >/dev/null; then
+    die "installation des paquets impossible. Si vous n'avez pas d'abonnement Proxmox, activez le depot
+    'no-subscription' (Interface web > Noeud > Mises a jour > Depots) puis relancez."
+fi
 echo "  OK"
 
 step "Recuperation des sources"
