@@ -57,7 +57,7 @@ echo "  OK"
 
 step "Recuperation des sources"
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo /nonexistent)
-if [ -f "$HERE/src/xdpguard.c" ]; then
+if [ -f "$HERE/xdpguard.c" ]; then
     SRC=$HERE
     echo "  sources locales : $SRC"
 else
@@ -75,12 +75,12 @@ step "Compilation du programme XDP"
 ARCH_INC=/usr/include/$(uname -m)-linux-gnu
 mkdir -p "$LIB"
 clang -O2 -g -Wall -target bpf -I"$ARCH_INC" \
-    -c "$SRC/src/xdpguard.c" -o "$LIB/xdpguard.o"
+    -c "$SRC/xdpguard.c" -o "$LIB/xdpguard.o"
 echo "  $LIB/xdpguard.o"
 
 step "Installation des fichiers"
-install -m 0755 "$SRC/src/xdpguard" /usr/local/sbin/xdpguard
-install -m 0644 "$SRC/src/helper.py" "$LIB/helper.py"
+install -m 0755 "$SRC/xdpguard" /usr/local/sbin/xdpguard
+install -m 0644 "$SRC/helper.py" "$LIB/helper.py"
 install -m 0644 "$SRC/xdpguard.service" /etc/systemd/system/xdpguard.service
 install -m 0755 "$SRC/uninstall.sh" "$LIB/uninstall.sh"
 mkdir -p "$CONF_DIR"

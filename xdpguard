@@ -1,0 +1,386 @@
+#!/usr/bin/env bash
+# XDPGuard - CLI de gestion du filtre anti-DDoS XDP
+set -u
+
+CONF_DIR=/etc/xdpguard
+CONF=$CONF_DIR/xdpguard.conf
+LIB=/usr/local/lib/xdpguard
+OBJ=$LIB/xdpguard.o
+HELPER="python3 $LIB/helper.py"
+PIN=/sys/fs/bpf/xdpguard
+STATE=/run/xdpguard/attached
+
+if [ -t 1 ] && [ -t 2 ]; then
+    RED=$'\e[31m'; GRN=$'\e[32m'; YLW=$'\e[33m'; RST=$'\e[0m'
+else
+    RED=; GRN=; YLW=; RST=
+fi
+info() { echo "${GRN}[xdpguard]${RST} $*"; }
+warn() { echo "${YLW}[xdpguard]${RST} $*" >&2; }
+# Contrat API : message lisible sur la DERNIERE ligne de stderr, code != 0
+die()  { echo "$*" >&2; exit 1; }
+
+JSON=0
+for _a in "$@"; do [ "$_a" = "--json" ] && JSON=1; done
+
+[ "$(id -u)" -eq 0 ] || die "a lancer en root"
+
+load_conf() {
+    INTERFACES=auto; XDP_MODE=auto; MODE=enforce
+    PPS_LIMIT=100000; SYN_LIMIT=2000; UDP_LIMIT=50000; ICMP_LIMIT=200
+    AMP_LIMIT=5000; BAN_SECONDS=60; DROP_FRAGMENTS=0
+    # shellcheck disable=SC1090
+    [ -f "$CONF" ] && . "$CONF"
+}
+
+# --- detection de l'interface physique derriere vmbrX / vlan / bond ---
+resolve_phys() {
+    local d=$1 p
+    [ -e "/sys/class/net/$d" ] || return 0
+    if [ -f "/proc/net/vlan/$d" ]; then
+        d=$(awk '/^Device:/{print $2}' "/proc/net/vlan/$d")
+    fi
+    if [ -d "/sys/class/net/$d/bridge" ]; then
+        for p in /sys/class/net/"$d"/brif/*; do
+            [ -e "$p" ] || continue
+            p=$(basename "$p")
+            case $p in tap*|veth*|fwpr*|fwln*|fwbr*) continue ;; esac
+            resolve_phys "$p"
+        done
+    else
+        echo "$d"
+    fi
+}
+
+detect_ifaces() {
+    local dev
+    for fam in -4 -6; do
+        dev=$(ip "$fam" route show default 2>/dev/null |
+              awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+        [ -n "$dev" ] && resolve_phys "$dev"
+    done | sort -u
+}
+
+get_ifaces() {
+    if [ "$INTERFACES" = "auto" ] || [ -z "$INTERFACES" ]; then
+        detect_ifaces
+    else
+        tr ' ,' '\n\n' <<<"$INTERFACES" | sed '/^$/d'
+    fi
+}
+
+lro_off() {
+    local d=$1 s
+    ethtool -K "$d" lro off >/dev/null 2>&1 || true
+    if [ -f "/sys/class/net/$d/bonding/slaves" ]; then
+        for s in $(cat "/sys/class/net/$d/bonding/slaves"); do
+            ethtool -K "$s" lro off >/dev/null 2>&1 || true
+        done
+    fi
+}
+
+try_attach() {
+    local dev=$1 m=$2
+    bpftool net attach "$m" pinned "$PIN/prog" dev "$dev" overwrite 2>/tmp/xdpguard.err
+}
+
+attach() {
+    local dev=$1 modes m
+    case $XDP_MODE in
+        native)  modes="xdpdrv" ;;
+        generic) modes="xdpgeneric" ;;
+        *)       modes="xdpdrv xdpgeneric" ;;
+    esac
+    for m in $modes; do
+        if try_attach "$dev" "$m"; then echo "$m"; return 0; fi
+        if [ "$m" = xdpdrv ]; then
+            lro_off "$dev"
+            if try_attach "$dev" "$m"; then echo "$m"; return 0; fi
+        fi
+    done
+    return 1
+}
+
+detach_dev() {
+    ip link set dev "$1" xdpgeneric off 2>/dev/null
+    ip link set dev "$1" xdpdrv off 2>/dev/null
+    ip link set dev "$1" xdp off 2>/dev/null
+    return 0
+}
+
+apply_cfg() {
+    local m
+    case $MODE in
+        enforce) m=1 ;; monitor) m=2 ;; off) m=0 ;;
+        *) die "MODE invalide: $MODE (enforce|monitor|off)" ;;
+    esac
+    $HELPER cfg-set pps "$PPS_LIMIT" || exit 1
+    $HELPER cfg-set syn "$SYN_LIMIT" || exit 1
+    $HELPER cfg-set udp "$UDP_LIMIT" || exit 1
+    $HELPER cfg-set icmp "$ICMP_LIMIT" || exit 1
+    $HELPER cfg-set amp "$AMP_LIMIT" || exit 1
+    $HELPER cfg-set ban_sec "$BAN_SECONDS" || exit 1
+    $HELPER cfg-set drop_frag "$DROP_FRAGMENTS" || exit 1
+    $HELPER cfg-set mode "$m" || exit 1
+}
+
+load_lists() {
+    $HELPER lpm-load whitelist "$CONF_DIR/whitelist.txt"
+    $HELPER lpm-load blacklist "$CONF_DIR/blacklist.txt"
+}
+
+is_loaded() { [ -e "$PIN/prog" ]; }
+
+cmd_start() {
+    load_conf
+    [ -f "$OBJ" ] || die "$OBJ introuvable (relancer install.sh)"
+    is_loaded && cmd_stop quiet
+    mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf
+    mkdir -p "$PIN/maps" /run/xdpguard
+    bpftool prog load "$OBJ" "$PIN/prog" type xdp pinmaps "$PIN/maps" ||
+        { rm -rf "$PIN"; die "echec du chargement du programme BPF"; }
+    apply_cfg
+    load_lists
+    $HELPER port-load
+    : >"$STATE"
+    local dev mode ok=0
+    for dev in $(get_ifaces); do
+        if mode=$(attach "$dev"); then
+            echo "$dev $mode" >>"$STATE"
+            ok=1
+            if [ "$mode" = xdpgeneric ]; then
+                warn "$dev : mode GENERIC (le driver ne supporte pas XDP natif) - perfs limitees, 10 Gb/s non garantis"
+            else
+                info "$dev : attache en mode NATIF ($mode)"
+            fi
+        else
+            warn "$dev : impossible d'attacher XDP : $(cat /tmp/xdpguard.err 2>/dev/null)"
+        fi
+    done
+    [ $ok -eq 1 ] || { cmd_stop quiet; die "aucune interface protegee"; }
+    info "actif - mode $MODE"
+}
+
+cmd_stop() {
+    load_conf
+    local dev _m
+    if [ -f "$STATE" ]; then
+        while read -r dev _m; do detach_dev "$dev"; done <"$STATE"
+        rm -f "$STATE"
+    fi
+    rm -rf "$PIN"
+    [ "${1:-}" = quiet ] || info "arrete - plus aucun filtrage"
+}
+
+mode_num() {
+    case $MODE in enforce) echo 1 ;; monitor) echo 2 ;; *) echo 0 ;; esac
+}
+
+cmd_status_json() {
+    load_conf
+    if ! is_loaded; then
+        echo '{"loaded": false, "iface": "", "attach": "", "mode": 0}'
+        return 0
+    fi
+    local ifs="" att="" dev m
+    if [ -f "$STATE" ]; then
+        while read -r dev m; do
+            ifs="${ifs:+$ifs }$dev"
+            case $m in xdpdrv) m=native ;; xdpgeneric) m=generic ;; esac
+            case " $att " in *" $m "*) ;; *) att="${att:+$att }$m" ;; esac
+        done <"$STATE"
+    fi
+    local mode
+    mode=$($HELPER cfg-show --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["mode"])')
+    printf '{"loaded": true, "iface": "%s", "attach": "%s", "mode": %s}\n' "$ifs" "$att" "${mode:-0}"
+}
+
+cmd_cfg_show() {
+    load_conf
+    if is_loaded; then
+        if [ $JSON -eq 1 ]; then $HELPER cfg-show --json; else $HELPER cfg-show; fi
+        return
+    fi
+    if [ $JSON -eq 1 ]; then
+        printf '{"mode":%s,"pps":%s,"syn":%s,"udp":%s,"icmp":%s,"amp":%s,"ban_sec":%s,"drop_frag":%s}\n' \
+            "$(mode_num)" "$PPS_LIMIT" "$SYN_LIMIT" "$UDP_LIMIT" "$ICMP_LIMIT" "$AMP_LIMIT" "$BAN_SECONDS" "$DROP_FRAGMENTS"
+    else
+        printf 'mode %s\npps %s\nsyn %s\nudp %s\nicmp %s\namp %s\nban_sec %s\ndrop_frag %s\n' \
+            "$(mode_num)" "$PPS_LIMIT" "$SYN_LIMIT" "$UDP_LIMIT" "$ICMP_LIMIT" "$AMP_LIMIT" "$BAN_SECONDS" "$DROP_FRAGMENTS"
+    fi
+}
+
+# cfg-set <mode|pps|syn|udp|icmp|amp|ban_sec|drop_frag> <entier> : maps BPF + conf
+cmd_cfg_set() {
+    local p=${1:-} v=${2:-} k
+    [ -n "$p" ] && [ -n "$v" ] || die "usage: xdpguard cfg-set <mode|pps|syn|udp|icmp|amp|ban_sec|drop_frag> <entier>"
+    [[ $v =~ ^[0-9]+$ ]] || die "valeur invalide: $v (entier >= 0 attendu)"
+    case $p in
+        mode)
+            case $v in 0) v=off ;; 1) v=enforce ;; 2) v=monitor ;;
+                *) die "mode invalide: $v (0=off, 1=actif, 2=surveillance)" ;; esac
+            k=MODE ;;
+        pps) k=PPS_LIMIT ;; syn) k=SYN_LIMIT ;; udp) k=UDP_LIMIT ;;
+        icmp) k=ICMP_LIMIT ;; amp) k=AMP_LIMIT ;; ban_sec) k=BAN_SECONDS ;;
+        drop_frag)
+            [ "$v" -le 1 ] || die "drop_frag invalide: $v (0 ou 1)"
+            k=DROP_FRAGMENTS ;;
+        *) die "parametre inconnu: $p (mode|pps|syn|udp|icmp|amp|ban_sec|drop_frag)" ;;
+    esac
+    set_conf_var "$k" "$v"
+    load_conf
+    if is_loaded; then apply_cfg; fi
+}
+
+cmd_status() {
+    [ $JSON -eq 1 ] && { cmd_status_json; return; }
+    load_conf
+    if ! is_loaded; then echo "XDPGuard : ${RED}inactif${RST}"; return 3; fi
+    echo "XDPGuard : ${GRN}actif${RST} (mode $MODE)"
+    echo "Interfaces :"
+    [ -f "$STATE" ] && sed 's/^/  /' "$STATE"
+    echo "Limites par source : ${PPS_LIMIT} pps | SYN ${SYN_LIMIT}/s | UDP ${UDP_LIMIT}/s | ICMP ${ICMP_LIMIT}/s | reflexion ${AMP_LIMIT}/s | ban ${BAN_SECONDS}s"
+    echo
+    $HELPER stats
+}
+
+set_conf_var() {
+    local k=$1 v=$2
+    if grep -q "^$k=" "$CONF"; then
+        sed -i "s|^$k=.*|$k=\"$v\"|" "$CONF"
+    else
+        echo "$k=\"$v\"" >>"$CONF"
+    fi
+}
+
+cmd_set() {
+    local p=${1:-} v=${2:-} k
+    [ -n "$p" ] && [ -n "$v" ] || die "usage: xdpguard set <pps|syn|udp|icmp|amp|ban|frags> <valeur>"
+    [[ $v =~ ^[0-9]+$ ]] || die "valeur numerique attendue"
+    case $p in
+        pps) k=PPS_LIMIT ;; syn) k=SYN_LIMIT ;; udp) k=UDP_LIMIT ;;
+        icmp) k=ICMP_LIMIT ;; amp) k=AMP_LIMIT ;; ban) k=BAN_SECONDS ;;
+        frags) k=DROP_FRAGMENTS ;;
+        *) die "parametre inconnu: $p" ;;
+    esac
+    set_conf_var "$k" "$v"
+    load_conf
+    is_loaded && apply_cfg
+    info "$k=$v"
+}
+
+cmd_mode() {
+    case ${1:-} in enforce|monitor|off) ;; *) die "usage: xdpguard mode <enforce|monitor|off>" ;; esac
+    set_conf_var MODE "$1"
+    load_conf
+    is_loaded && apply_cfg
+    info "mode $1"
+}
+
+cmd_list() {
+    local kind=$1 op=${2:-list} cidr=${3:-} f="$CONF_DIR/$1.txt" n
+    case $kind in whitelist|blacklist) ;; *) die "liste invalide: $kind (whitelist|blacklist)" ;; esac
+    case $op in
+        add)
+            [ -n "$cidr" ] || die "usage: xdpguard lpm-add $kind <ip/cidr>"
+            n=$($HELPER cidr-norm "$cidr") || exit 1
+            mkdir -p "$CONF_DIR"
+            grep -qxF "$n" "$f" 2>/dev/null || echo "$n" >>"$f"
+            $HELPER lpm-add "$kind" "$n" || exit 1
+            info "$n ajoute a la $kind" ;;
+        del|rm)
+            [ -n "$cidr" ] || die "usage: xdpguard lpm-del $kind <ip/cidr>"
+            n=$($HELPER cidr-norm "$cidr") || exit 1
+            if [ -f "$f" ]; then
+                # retire la forme normalisee ET la forme saisie
+                python3 - "$f" "$n" "$cidr" <<'PY'
+import sys
+f, keep = sys.argv[1], set(sys.argv[2:])
+lines = open(f).read().splitlines()
+with open(f, "w") as o:
+    for l in lines:
+        if l.split("#", 1)[0].strip() not in keep:
+            o.write(l + "\n")
+PY
+            fi
+            $HELPER lpm-del "$kind" "$n" || exit 1
+            info "$n retire de la $kind" ;;
+        list)
+            if [ $JSON -eq 1 ]; then $HELPER lpm-list "$kind" --json; else $HELPER lpm-list "$kind"; fi ;;
+        *) die "usage: xdpguard $kind <add|del|list> [ip/cidr]" ;;
+    esac
+}
+
+usage() {
+    cat <<EOF
+XDPGuard - protection anti-DDoS XDP pour Proxmox VE
+
+  xdpguard start | stop | restart     demarrer / arreter le filtre
+  xdpguard status                     etat, interfaces et compteurs
+  xdpguard top                        statistiques en temps reel (pps)
+  xdpguard mode enforce|monitor|off   bloquer / seulement compter / desactiver
+  xdpguard set <param> <valeur>       pps, syn, udp, icmp, amp, ban, frags
+  xdpguard config                     valeurs actives dans le noyau
+  xdpguard whitelist add|del|list [cidr]
+  xdpguard blacklist add|del|list [cidr]
+  xdpguard ban <ip> [secondes]        bannir une IP (defaut 3600 s)
+  xdpguard unban <ip>
+  xdpguard bans                       bans actifs (auto + manuels)
+  xdpguard ifaces                     interfaces detectees automatiquement
+
+Regles par port de destination (persistees dans $CONF_DIR/ports.conf) :
+  xdpguard port-set <port> <tcp|udp|all> <allow|block|limit> [pps]
+  xdpguard port-del <port> <tcp|udp|all>
+  xdpguard port-list [--json]
+    block = tout jeter | limit = pps max par IP source | allow = exempte des limites par source
+
+API (pour un panneau / script) - lecture en JSON avec --json :
+  status --json, cfg-show --json, stats --json, port-list --json,
+  lpm-list <whitelist|blacklist> --json, bans --json
+  cfg-set <mode|pps|syn|udp|icmp|amp|ban_sec|drop_frag> <entier>
+  lpm-add|lpm-del <whitelist|blacklist> <cidr>
+
+Config : $CONF
+EOF
+}
+
+# Arguments sans --json
+ARGS=()
+for _a in "$@"; do [ "$_a" = "--json" ] || ARGS+=("$_a"); done
+set -- "${ARGS[@]+"${ARGS[@]}"}"
+
+jflag() { [ $JSON -eq 1 ] && echo --json; }
+
+case ${1:-help} in
+    start)   cmd_start ;;
+    stop)    cmd_stop ;;
+    restart) cmd_stop quiet; cmd_start ;;
+    status)  cmd_status ;;
+    top|watch) $HELPER stats --watch ;;
+    stats)   $HELPER stats $(jflag) ;;
+    config|cfg-show) cmd_cfg_show ;;
+    cfg-set) cmd_cfg_set "${2:-}" "${3:-}" ;;
+    mode)    cmd_mode "${2:-}" ;;
+    set)     cmd_set "${2:-}" "${3:-}" ;;
+    whitelist|blacklist) cmd_list "$1" "${2:-list}" "${3:-}" ;;
+    lpm-add)  cmd_list "${2:-}" add "${3:-}" ;;
+    lpm-del)  cmd_list "${2:-}" del "${3:-}" ;;
+    lpm-list) cmd_list "${2:-}" list ;;
+    port-set)
+        [ $# -ge 4 ] || die "usage: xdpguard port-set <port> <tcp|udp|all> <allow|block|limit> [pps]"
+        $HELPER port-set "$2" "$3" "$4" ${5:+"$5"} || exit 1 ;;
+    port-del)
+        [ $# -ge 3 ] || die "usage: xdpguard port-del <port> <tcp|udp|all>"
+        $HELPER port-del "$2" "$3" || exit 1 ;;
+    port-list) $HELPER port-list $(jflag) ;;
+    ban)     [ -n "${2:-}" ] || die "usage: xdpguard ban <ip> [secondes]"
+             $HELPER ban "$2" "${3:-3600}" || exit 1
+             [ $JSON -eq 1 ] || info "$2 banni" ;;
+    unban)   [ -n "${2:-}" ] || die "usage: xdpguard unban <ip>"
+             $HELPER unban "$2" || exit 1
+             [ $JSON -eq 1 ] || info "$2 debanni" ;;
+    bans)    $HELPER bans $(jflag) ;;
+    ifaces)  load_conf; get_ifaces ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; die "commande inconnue: $1" ;;
+esac
